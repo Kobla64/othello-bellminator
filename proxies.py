@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from othello import Othello
+from bots.bot_random import JogadorAleatorio
 
 __all__ = [
     "Othello",
@@ -94,38 +95,6 @@ class JogadorProxy:
 
 
 # ==============================================================================
-# CLASSE JOGADOR ALEATÓRIO
-# ==============================================================================
-
-class JogadorAleatorio:
-    """Jogador de referência que seleciona jogadas válidas aleatoriamente."""
-
-    def __init__(self):
-        pass
-
-    def nova_partida(self, jogo, jogador, id_oponente=None):
-        pass
-
-    def escolhe_jogada(self, jogo):
-        jogadas_possiveis = jogo.jogadas_legais()
-        indice = int(np.random.choice(len(jogadas_possiveis)))
-        return jogadas_possiveis[indice]
-
-    def informa_propria_jogada(self, tabuleiro_antes, jogada, tabuleiro_depois):
-        pass
-
-    def informa_jogada_oponente(self, tabuleiro_antes, jogada, tabuleiro_depois):
-        pass
-
-    def informa_fim(self, jogo_final):
-        pass
-
-    @classmethod
-    def cria_jogador(cls):
-        return JogadorAleatorio()
-
-
-# ==============================================================================
 # FUNÇÃO QUE REALIZA AS PARTIDAS (compara_ais)
 # ==============================================================================
 
@@ -163,16 +132,18 @@ def compara_ais(primeiro_modulo, segundo_modulo, partidas, progresso_func=None, 
     # Criação dos jogadores
     try:
         jogador1 = JogadorProxy(primeiro_modulo)
-    except ErroJogador:
+    except ErroJogador as ex:
         if erro_func:
-            erro_func("Impossível criar jogador 1", 0)
+            detalhe = f": {ex.__cause__}" if ex.__cause__ else (f": {ex}" if str(ex) else "")
+            erro_func(f"Impossível criar jogador 1{detalhe}", 0)
         return saida(-1, "falha_criacao")
 
     try:
         jogador2 = JogadorProxy(segundo_modulo)
-    except ErroJogador:
+    except ErroJogador as ex:
         if erro_func:
-            erro_func("Impossível criar jogador 2", 1)
+            detalhe = f": {ex.__cause__}" if ex.__cause__ else (f": {ex}" if str(ex) else "")
+            erro_func(f"Impossível criar jogador 2{detalhe}", 1)
         return saida(1, "falha_criacao")
 
     jogadores = [jogador1, jogador2]
