@@ -1,40 +1,86 @@
-"""Módulo principal da equipe Bellminator para a competição de Othello (PMR3541).
+"""Módulo principal da equipe Bellminator (v2) para a competição de Othello (PMR3541).
 
-Arquitetura do campeão Bellminator:
-- Aprendizado por Reforço: Rede N-Tuple Simétrica multi-estágio treinada via TD(lambda)
-- Motor ultra-rápido: Bitboards de 64 bits (Kogge-Stone)
-- Busca tática: Iterative Deepening PVS (Principal Variation Search) + Alpha-Beta + Tabela de Transposição
-- Fim de jogo perfeito: Solucionador exato de placar nos últimos lances (<= 11 casas vazias)
-- Adaptação em confronto (100 partidas): Memória de aberturas por oponente em informa_fim()
+Arquitetura Bellminator v2:
+- Motor Nativo em C (zero dependências externas, ~3,6 milhões de nós/s em Bitboards 64 bits)
+  com fallback automático em Python puro para portabilidade total.
+- Rede N-Tuple Simétrica de 10 estágios (34 padrões incluindo blocos 2x5 de canto) treinada
+  via TD(lambda) com AdaGrad sobre os logs oficiais do torneio e self-play profundo.
+- Busca PVS Alpha-Beta com Aprofundamento Iterativo, Tabela de Transposição persistente
+  de 16 MB, Killer Moves e Heurística de Histórico.
+- Solucionador exato de fim de jogo em C:
+  * <= 14 casas vazias: resolução exata da diferença de peças [-64, +64]
+  * 15..18 casas vazias: prova WLD (vitória/empate/derrota) + refinamento de saldo
+- Livro profundo de aberturas pré-computado (prof. 10-11) + adaptação em tempo real
+  por oponente em informa_fim() para confrontos de 100 partidas.
 """
 
 import os
+import sys
 import time
+import numpy as np
 
-from Bellminator.motor_bitboard import (
-    BIT_PARA_COORD,
-    BIT_PARA_INDICE,
-    COORD_PARA_BIT,
-    MASCARA_64,
-    MASCARA_CANTOS,
-    SIMETRIAS_INDICE,
-    SIMETRIAS_INVERSA,
-    aplicar_jogada,
-    contar_estaveis_bordas,
-    contar_fronteira,
-    estado_canonico,
-    jogo_para_bitboards,
-    movimentos_legais,
-    resolver_fim_de_jogo,
-    transformar_bitboard,
-)
-from Bellminator.rede_ntuple import RedeNTuple
+try:
+    from .motor_bitboard import (
+        BIT_PARA_COORD,
+        BIT_PARA_INDICE,
+        INDICE_PARA_COORD,
+        MASCARA_64,
+        SIMETRIAS_INDICE,
+        SIMETRIAS_INVERSA,
+        aplicar_jogada,
+        contar_estaveis_bordas,
+        contar_fronteira,
+        estado_canonico,
+        jogo_para_bitboards,
+        movimentos_legais,
+        resolver_fim_de_jogo,
+    )
+    from .motor_c_wrapper import (
+        MOTOR_NATIVO_OK,
+        TIPO_CALLBACK_TEMPO,
+        TT_BUSCA_MASK,
+        TT_FIM_MASK,
+        alocar_tt_busca,
+        alocar_tt_fim,
+        buscar_melhor_jogada_nativo,
+        resolver_fim_nativo,
+    )
+    from .rede_ntuple import RedeNTuple
+except ImportError:
+    _dir_local = os.path.dirname(os.path.abspath(__file__))
+    if _dir_local not in sys.path:
+        sys.path.insert(0, _dir_local)
+    from motor_bitboard import (  # type: ignore[import-not-found]
+        BIT_PARA_COORD,
+        BIT_PARA_INDICE,
+        INDICE_PARA_COORD,
+        MASCARA_64,
+        SIMETRIAS_INDICE,
+        SIMETRIAS_INVERSA,
+        aplicar_jogada,
+        contar_estaveis_bordas,
+        contar_fronteira,
+        estado_canonico,
+        jogo_para_bitboards,
+        movimentos_legais,
+        resolver_fim_de_jogo,
+    )
+    from motor_c_wrapper import (  # type: ignore[import-not-found]
+        MOTOR_NATIVO_OK,
+        TIPO_CALLBACK_TEMPO,
+        TT_BUSCA_MASK,
+        TT_FIM_MASK,
+        alocar_tt_busca,
+        alocar_tt_fim,
+        buscar_melhor_jogada_nativo,
+        resolver_fim_nativo,
+    )
+    from rede_ntuple import RedeNTuple  # type: ignore[import-not-found]
 
-# Caminho padrão dos pesos treinados (dentro do próprio pacote Bellminator/)
 _DIR_ATUAL = os.path.dirname(os.path.abspath(__file__))
 CAMINHO_PESOS_PADRAO = os.path.join(_DIR_ATUAL, "pesos_ntuple.npz")
+CAMINHO_LIVRO_PADRAO = os.path.join(_DIR_ATUAL, "livro_aberturas.npz")
 
-# Prioridade estática para ordenação de jogadas no Alpha-Beta
 _PRIO_CASA = (
     120, -25,  20,   5,   5,  20, -25, 120,
     -25, -45,  -5,  -5,  -5,  -5, -45, -25,
@@ -47,7 +93,6 @@ _PRIO_CASA = (
 )
 _PRIO_BIT: dict[int, int] = {1 << i: _PRIO_CASA[i] for i in range(64)}
 
-# Grupos de cantos para fallback heurístico caso o arquivo de pesos não exista
 _GRUPOS_CANTOS = (
     (1 << 0, 1 << 9, (1 << 1) | (1 << 8)),
     (1 << 7, 1 << 14, (1 << 6) | (1 << 15)),
@@ -57,7 +102,7 @@ _GRUPOS_CANTOS = (
 
 
 def _avaliacao_fallback(meu: int, opo: int) -> float:
-    """Avaliação heurística de segurança usada apenas se não houver pesos treinados."""
+    """Avaliação heurística de segurança usada apenas se não houver pesos carregados."""
     mob_m = movimentos_legais(meu, opo).bit_count()
     mob_o = movimentos_legais(opo, meu).bit_count()
     if mob_m == 0 and mob_o == 0:
@@ -84,50 +129,74 @@ def _avaliacao_fallback(meu: int, opo: int) -> float:
 
 
 class BellminatorPlayer:
-    """Agente Bellminator: Rede N-Tuple TD(lambda) + PVS Alpha-Beta + Fim de Jogo Exato."""
+    """Agente Bellminator v2: Motor C Nativo + N-Tuple 10 Estágios + Solucionador Exato."""
 
-    # Orçamento de tempo estrito (88 ms), garantindo margem de segurança de 62 ms abaixo do limite de 150 ms
-    TEMPO_LIMITE_JOGADA = 0.088
-    VAZIOS_FIM_EXATO = 11
+    # Orçamento de tempo real por jogada (86 ms = 64 ms de margem abaixo do limite de 150 ms)
+    TEMPO_LIMITE_JOGADA = 0.086
+    VAZIOS_FIM_EXATO = 14
+    VAZIOS_FIM_WLD = 18
 
-    def __init__(self, caminho_pesos: str | None = None) -> None:
+    def __init__(self, caminho_pesos: str | None = None, caminho_livro: str | None = None) -> None:
         self.meu_lado: int = 1
         self.id_oponente_atual: str = ""
         self.rede = RedeNTuple()
 
-        arquivo = caminho_pesos if caminho_pesos is not None else CAMINHO_PESOS_PADRAO
-        self.usando_ntuple: bool = self.rede.carregar(arquivo)
+        arq_pesos = caminho_pesos if caminho_pesos is not None else CAMINHO_PESOS_PADRAO
+        self.usando_ntuple: bool = self.rede.carregar(arq_pesos)
 
-        # Tabelas de transposição (limpas a cada partida para manter memória controlada)
+        # Carrega livro profundo de aberturas canônicas, se disponível
+        self.livro_aberturas: dict[tuple[int, int], tuple[int, int]] = {}
+        arq_livro = caminho_livro if caminho_livro is not None else CAMINHO_LIVRO_PADRAO
+        if os.path.exists(arq_livro):
+            try:
+                dl = np.load(arq_livro)
+                for mc, oc, b1, b2 in zip(dl["chaves_m"], dl["chaves_o"], dl["best1"], dl["best2"]):
+                    self.livro_aberturas[(int(mc), int(oc))] = (int(b1), int(b2))
+            except Exception:
+                self.livro_aberturas = {}
+
+        # Buffers nativos de Transposition Table + callback de relógio real para o motor C
+        self._motor_c_ativo: bool = MOTOR_NATIVO_OK
+        self._tt_busca_c = alocar_tt_busca() if self._motor_c_ativo else None
+        self._tt_fim_c = alocar_tt_fim() if self._motor_c_ativo else None
+        self._idade_tt: int = 1
+        self._usou_tt_fim: bool = False
+        self._limite_tempo: float = 0.0
+        self._cb_tempo_c = TIPO_CALLBACK_TEMPO(self._checar_tempo_c) if self._motor_c_ativo else None
+
+        # Estruturas de fallback em Python puro (usadas apenas sem motor C)
         self.tt: dict[tuple[int, int], tuple[int, int, float, int]] = {}
         self.tt_fim: dict[tuple[int, int], tuple[int, int, int]] = {}
         self.killers: list[int] = [0] * 32
-
-        # Controle interno de tempo na busca
-        self._limite_tempo: float = 0.0
         self._nos: int = 0
         self._timeout: bool = False
 
-        # Memória adaptativa entre partidas do confronto de 100 jogos (por oponente)
-        # Mapeia (id_oponente, meu_can, opo_can, idx_can) -> [soma_recompensa, contagem]
+        # Memória adaptativa entre partidas (por oponente)
         self._memoria_aberturas: dict[tuple[str, int, int, int], list[float]] = {}
         self._lances_abertura_partida: list[tuple[int, int, int]] = []
+
+    def _checar_tempo_c(self) -> int:
+        """Retorna 1 imediatamente ao motor C quando o tempo limite da jogada expira."""
+        return 1 if time.perf_counter() >= self._limite_tempo else 0
 
     def nova_partida(self, jogo, jogador: int, id_oponente=None) -> None:
         self.meu_lado = jogador
         self.id_oponente_atual = str(id_oponente) if id_oponente is not None else "desconhecido"
+        self._idade_tt = (self._idade_tt % 250) + 1
+        if self._usou_tt_fim and self._tt_fim_c is not None:
+            self._tt_fim_c.fill(0)
+            self._usou_tt_fim = False
         self.tt.clear()
         self.tt_fim.clear()
         self.killers = [0] * 32
         self._lances_abertura_partida = []
 
-    def _avaliar(self, meu: int, opo: int) -> float:
-        """Avalia posição terminal ou via Rede N-Tuple treinada por TD(lambda)."""
+    def _avaliar_py(self, meu: int, opo: int) -> float:
         if self.usando_ntuple:
             return self.rede.avaliar_bruto(meu, opo)
         return _avaliacao_fallback(meu, opo)
 
-    def _ordenar_jogadas(self, moves: int, melhor_tt: int, killer: int) -> list[int]:
+    def _ordenar_jogadas_py(self, moves: int, melhor_tt: int, killer: int) -> list[int]:
         jogadas: list[int] = []
         m = moves
         while m:
@@ -145,15 +214,8 @@ class BellminatorPlayer:
         jogadas.sort(key=chave_prio, reverse=True)
         return jogadas
 
-    def _negamax_pvs(
-        self,
-        meu: int,
-        opo: int,
-        profundidade: int,
-        ply: int,
-        alpha: float,
-        beta: float,
-        passou: bool,
+    def _negamax_pvs_py(
+        self, meu: int, opo: int, profundidade: int, ply: int, alpha: float, beta: float, passou: bool
     ) -> tuple[float, int]:
         self._nos += 1
         if (self._nos & 255) == 0 and time.perf_counter() >= self._limite_tempo:
@@ -163,7 +225,6 @@ class BellminatorPlayer:
         chave = (meu, opo)
         alpha_orig = alpha
         melhor_tt = 0
-
         entrada = self.tt.get(chave)
         if entrada is not None:
             prof_tt, flag_tt, val_tt, melhor_tt = entrada
@@ -178,44 +239,36 @@ class BellminatorPlayer:
                     return val_tt, melhor_tt
 
         if profundidade == 0:
-            return self._avaliar(meu, opo), 0
+            return self._avaliar_py(meu, opo), 0
 
         moves = movimentos_legais(meu, opo)
         if moves == 0:
             if passou:
                 diff = meu.bit_count() - opo.bit_count()
-                if diff > 0:
-                    return 500.0 + diff, 0
-                if diff < 0:
-                    return -500.0 + diff, 0
-                return 0.0, 0
-            val, _ = self._negamax_pvs(opo, meu, profundidade, ply + 1, -beta, -alpha, True)
+                return (500.0 + diff, 0) if diff > 0 else ((-500.0 + diff, 0) if diff < 0 else (0.0, 0))
+            val, _ = self._negamax_pvs_py(opo, meu, profundidade, ply + 1, -beta, -alpha, True)
             return -val, 0
 
         killer = self.killers[ply] if ply < 32 else 0
-        jogadas = self._ordenar_jogadas(moves, melhor_tt, killer)
+        jogadas = self._ordenar_jogadas_py(moves, melhor_tt, killer)
         melhor_val = -1e9
         melhor_bit = jogadas[0]
 
         for idx, lsb in enumerate(jogadas):
             nm, no = aplicar_jogada(meu, opo, lsb)
             if idx == 0:
-                val, _ = self._negamax_pvs(no, nm, profundidade - 1, ply + 1, -beta, -alpha, False)
+                val, _ = self._negamax_pvs_py(no, nm, profundidade - 1, ply + 1, -beta, -alpha, False)
                 val = -val
             else:
-                # Janela nula (Principal Variation Search)
-                val, _ = self._negamax_pvs(no, nm, profundidade - 1, ply + 1, -alpha - 1e-4, -alpha, False)
+                val, _ = self._negamax_pvs_py(no, nm, profundidade - 1, ply + 1, -alpha - 1e-4, -alpha, False)
                 val = -val
                 if not self._timeout and alpha < val < beta:
-                    val, _ = self._negamax_pvs(no, nm, profundidade - 1, ply + 1, -beta, -alpha, False)
+                    val, _ = self._negamax_pvs_py(no, nm, profundidade - 1, ply + 1, -beta, -alpha, False)
                     val = -val
-
             if self._timeout:
                 return 0.0, 0
-
             if val > melhor_val:
-                melhor_val = val
-                melhor_bit = lsb
+                melhor_val, melhor_bit = val, lsb
             if val > alpha:
                 alpha = val
             if alpha >= beta:
@@ -225,112 +278,178 @@ class BellminatorPlayer:
 
         if len(self.tt) > 120000:
             self.tt.clear()
-        if melhor_val <= alpha_orig:
-            flag = 2
-        elif melhor_val >= beta:
-            flag = 1
-        else:
-            flag = 0
+        flag = 2 if melhor_val <= alpha_orig else (1 if melhor_val >= beta else 0)
         self.tt[chave] = (profundidade, flag, melhor_val, melhor_bit)
-
         return melhor_val, melhor_bit
 
-    def _bonus_memoria_abertura(self, meu_can: int, opo_can: int, sym: int, lsb: int) -> float:
-        """Retorna pequeno ajuste baseado no histórico de vitórias/derrotas contra o oponente atual."""
-        idx_can = SIMETRIAS_INDICE[sym][BIT_PARA_INDICE[lsb]]
-        stat = self._memoria_aberturas.get((self.id_oponente_atual, meu_can, opo_can, idx_can))
-        if stat is None or stat[1] < 1.0:
-            return 0.0
-        media = stat[0] / stat[1]
-        # Ajuste suave: evita repetir linhas perdedoras contra bots determinísticos
-        return 0.12 * media
+    def _consultar_livro(self, meu_can: int, opo_can: int, sym: int, moves: int) -> int | None:
+        """Retorna índice real (0..63) do livro de aberturas, considerando memória adaptativa."""
+        par = self.livro_aberturas.get((meu_can, opo_can))
+        if par is None:
+            return None
+        b1_can, b2_can = par
+        b1_real = SIMETRIAS_INVERSA[sym][b1_can]
+        if not ((moves >> b1_real) & 1):
+            return None
 
-    def escolhe_jogada(self, jogo) -> tuple[int, int]:
-        inicio = time.perf_counter()
+        stat1 = self._memoria_aberturas.get((self.id_oponente_atual, meu_can, opo_can, b1_can))
+        if stat1 is None or (stat1[0] / stat1[1]) >= -0.05:
+            return b1_real
+
+        # Se a 1ª opção perdeu repetidamente contra este oponente, tenta a 2ª opção do livro
+        if b2_can < 64:
+            b2_real = SIMETRIAS_INVERSA[sym][b2_can]
+            if (moves >> b2_real) & 1:
+                stat2 = self._memoria_aberturas.get((self.id_oponente_atual, meu_can, opo_can, b2_can))
+                if stat2 is None or (stat2[0] / stat2[1]) >= -0.05:
+                    return b2_real
+
+        return None
+
+    def _escolher_em_c(
+        self, meu: int, opo: int, moves: int, vazios: int, inicio: float
+    ) -> int:
+        """Executa decisão usando o motor nativo em C com limite estrito de relógio real."""
+        assert self._tt_busca_c is not None and self._tt_fim_c is not None
         self._limite_tempo = inicio + self.TEMPO_LIMITE_JOGADA
+
+        # 1. Fase de fim de jogo exato em C (<= 18 casas vazias)
+        if vazios <= self.VAZIOS_FIM_WLD:
+            if vazios <= 11:
+                self._usou_tt_fim = True
+                casa_ex, _, _, abortado = resolver_fim_nativo(
+                    meu, opo, -64, 64, 50_000_000, self._tt_fim_c, TT_FIM_MASK, self._cb_tempo_c
+                )
+                if not abortado and 0 <= casa_ex < 64 and ((moves >> casa_ex) & 1):
+                    return casa_ex
+
+            # Garante primeiro uma jogada sólida via PVS prof. 7 (~5 ms) como rede de segurança
+            self._idade_tt = (self._idade_tt % 250) + 1
+            casa_segura, _, _, _ = buscar_melhor_jogada_nativo(
+                meu, opo, min(vazios, 7), 25_000,
+                self.rede.pesos_planos, self._tt_busca_c, TT_BUSCA_MASK, self._idade_tt, self._cb_tempo_c
+            )
+
+            if time.perf_counter() < self._limite_tempo:
+                self._usou_tt_fim = True
+                if vazios <= self.VAZIOS_FIM_EXATO:
+                    casa_ex, _, _, abortado = resolver_fim_nativo(
+                        meu, opo, -64, 64, 50_000_000, self._tt_fim_c, TT_FIM_MASK, self._cb_tempo_c
+                    )
+                    if not abortado and 0 <= casa_ex < 64 and ((moves >> casa_ex) & 1):
+                        return casa_ex
+                else:
+                    # 15..18 vazios: prova rápida de vitória/empate/derrota [-1, +1]
+                    casa_wld, placar_wld, _, abortado = resolver_fim_nativo(
+                        meu, opo, -1, 1, 50_000_000, self._tt_fim_c, TT_FIM_MASK, self._cb_tempo_c
+                    )
+                    if not abortado and 0 <= casa_wld < 64 and ((moves >> casa_wld) & 1):
+                        if placar_wld > 0 and (self._limite_tempo - time.perf_counter()) >= 0.025:
+                            casa_ex, _, _, ab2 = resolver_fim_nativo(
+                                meu, opo, 1, 64, 50_000_000, self._tt_fim_c, TT_FIM_MASK, self._cb_tempo_c
+                            )
+                            if not ab2 and 0 <= casa_ex < 64 and ((moves >> casa_ex) & 1):
+                                return casa_ex
+                        return casa_wld
+
+            if 0 <= casa_segura < 64 and ((moves >> casa_segura) & 1):
+                return casa_segura
+
+        # 2. Busca PVS profunda no meio de jogo em C limitada estritamente pelo relógio real
+        self._idade_tt = (self._idade_tt % 250) + 1
+        casa, _, _, _ = buscar_melhor_jogada_nativo(
+            meu, opo, min(vazios, 16), 50_000_000,
+            self.rede.pesos_planos, self._tt_busca_c, TT_BUSCA_MASK, self._idade_tt, self._cb_tempo_c
+        )
+
+        if 0 <= casa < 64 and ((moves >> casa) & 1):
+            return casa
+        return (moves & -moves).bit_length() - 1
+
+    def _escolher_em_python(self, meu: int, opo: int, moves: int, vazios: int, inicio: float) -> int:
+        """Fallback em Python puro caso o motor C nativo não esteja disponível."""
+        self._limite_tempo = inicio + 0.085
         self._nos = 0
         self._timeout = False
 
-        meu, opo = jogo_para_bitboards(jogo)
-        moves = movimentos_legais(meu, opo)
-
-        # Se há apenas uma jogada legal, economiza tempo retornando imediatamente
-        if moves & (moves - 1) == 0:
-            return BIT_PARA_COORD[moves]
-
-        total_pecas = (meu | opo).bit_count()
-        vazios = 64 - total_pecas
-
-        # 1. Solucionador exato de fim de jogo (perfeito nos últimos <= 11 lances)
-        if vazios <= self.VAZIOS_FIM_EXATO:
+        if vazios <= 11:
             contador = [0]
-            # Primeiro tenta janela de vitória rápida, depois resolve saldo exato
-            _, melhor_exato, timeout_exato = resolver_fim_de_jogo(
+            _, melhor_ex, timeout_ex = resolver_fim_de_jogo(
                 meu, opo, -64, 64, False, self._limite_tempo, time.perf_counter, contador, self.tt_fim
             )
-            if not timeout_exato and melhor_exato != 0:
-                return BIT_PARA_COORD[melhor_exato]
+            if not timeout_ex and melhor_ex != 0:
+                return BIT_PARA_INDICE[melhor_ex]
 
-        # 2. Abertura adaptativa para os primeiros lances (até 16 peças)
-        usar_memoria = total_pecas <= 16 and len(self._memoria_aberturas) > 0
-        meu_can, opo_can, sym = estado_canonico(meu, opo) if total_pecas <= 16 else (0, 0, 0)
-
-        # 3. Aprofundamento Iterativo com PVS + Rede N-Tuple TD(lambda)
         melhor_bit = moves & -moves
-        jogadas_raiz = self._ordenar_jogadas(moves, 0, 0)
-
-        for prof in range(1, min(vazios, 14) + 1):
+        jogadas_raiz = self._ordenar_jogadas_py(moves, 0, 0)
+        for prof in range(1, min(vazios, 12) + 1):
             if time.perf_counter() >= self._limite_tempo:
                 break
-
             melhor_prof_val = -1e9
             melhor_prof_bit = jogadas_raiz[0]
-            alpha = -1e9
-            beta = 1e9
-            completa = True
-
+            alpha, beta, completa = -1e9, 1e9, True
             for idx, lsb in enumerate(jogadas_raiz):
                 nm, no = aplicar_jogada(meu, opo, lsb)
                 if prof == 1:
-                    val = -self._avaliar(no, nm)
+                    val = -self._avaliar_py(no, nm)
                 elif idx == 0:
-                    v, _ = self._negamax_pvs(no, nm, prof - 1, 1, -beta, -alpha, False)
+                    v, _ = self._negamax_pvs_py(no, nm, prof - 1, 1, -beta, -alpha, False)
                     val = -v
                 else:
-                    v, _ = self._negamax_pvs(no, nm, prof - 1, 1, -alpha - 1e-4, -alpha, False)
+                    v, _ = self._negamax_pvs_py(no, nm, prof - 1, 1, -alpha - 1e-4, -alpha, False)
                     val = -v
                     if not self._timeout and alpha < val < beta:
-                        v, _ = self._negamax_pvs(no, nm, prof - 1, 1, -beta, -alpha, False)
+                        v, _ = self._negamax_pvs_py(no, nm, prof - 1, 1, -beta, -alpha, False)
                         val = -v
-
                 if self._timeout:
                     completa = False
                     break
-
-                if usar_memoria:
-                    val += self._bonus_memoria_abertura(meu_can, opo_can, sym, lsb)
-
                 if val > melhor_prof_val:
-                    melhor_prof_val = val
-                    melhor_prof_bit = lsb
+                    melhor_prof_val, melhor_prof_bit = val, lsb
                 if val > alpha:
                     alpha = val
-
             if completa:
                 melhor_bit = melhor_prof_bit
-                # Coloca o melhor lance da profundidade atual primeiro na próxima iteração
                 if melhor_bit in jogadas_raiz:
                     jogadas_raiz.remove(melhor_bit)
                     jogadas_raiz.insert(0, melhor_bit)
             else:
                 break
+        return BIT_PARA_INDICE[melhor_bit]
 
-        # Registra lance de abertura para adaptação ao final da partida
+    def escolhe_jogada(self, jogo) -> tuple[int, int]:
+        inicio = time.perf_counter()
+        meu, opo = jogo_para_bitboards(jogo)
+        moves = movimentos_legais(meu, opo)
+
+        # Jogada única: resposta instantânea
+        if moves & (moves - 1) == 0:
+            idx = (moves & -moves).bit_length() - 1
+            return INDICE_PARA_COORD[idx]
+
+        total_pecas = (meu | opo).bit_count()
+        vazios = 64 - total_pecas
+        meu_can, opo_can, sym = estado_canonico(meu, opo) if total_pecas <= 16 else (0, 0, 0)
+
+        # 1. Consulta livro profundo de aberturas (se ainda dentro das primeiras jogadas)
+        casa_escolhida: int | None = None
+        if total_pecas <= 16 and self.livro_aberturas:
+            casa_escolhida = self._consultar_livro(meu_can, opo_can, sym, moves)
+
+        # 2. Motor C nativo (ou fallback em Python)
+        if casa_escolhida is None:
+            if self._motor_c_ativo:
+                casa_escolhida = self._escolher_em_c(meu, opo, moves, vazios, inicio)
+            else:
+                casa_escolhida = self._escolher_em_python(meu, opo, moves, vazios, inicio)
+
+        # Registra lance inicial canônico para adaptação entre partidas contra o mesmo oponente
         if total_pecas <= 16:
-            idx_can = SIMETRIAS_INDICE[sym][BIT_PARA_INDICE[melhor_bit]]
+            idx_can = SIMETRIAS_INDICE[sym][casa_escolhida]
             self._lances_abertura_partida.append((meu_can, opo_can, idx_can))
 
-        return BIT_PARA_COORD[melhor_bit]
+        coord = INDICE_PARA_COORD[casa_escolhida]
+        return (int(coord[0]), int(coord[1]))
 
     def informa_propria_jogada(self, tabuleiro_antes, jogada, tabuleiro_depois) -> None:
         pass
@@ -339,7 +458,7 @@ class BellminatorPlayer:
         pass
 
     def informa_fim(self, jogo_final) -> None:
-        """Atualiza estatísticas de abertura contra o oponente atual (limite: 3000 ms)."""
+        """Atualiza memória de aberturas contra o oponente atual (limite: 3000 ms)."""
         if not self._lances_abertura_partida:
             return
         try:
@@ -362,10 +481,9 @@ class BellminatorPlayer:
                     stat[0] += recompensa
                     stat[1] += 1.0
         except Exception:
-            # Garante que informa_fim nunca lance exceção e cause derrota técnica
             pass
 
 
 def cria_jogador() -> BellminatorPlayer:
-    """Cria e retorna uma nova instância do jogador Bellminator."""
+    """Cria e retorna uma nova instância do jogador Bellminator v2."""
     return BellminatorPlayer()

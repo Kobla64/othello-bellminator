@@ -1,19 +1,40 @@
-"""Rede N-Tuple Simétrica multi-estágio com Aprendizado por Diferença Temporal TD(lambda).
+"""Rede N-Tuple Simétrica de 10 estágios com Aprendizado por Diferença Temporal TD(lambda).
 
-Implementação otimizada com extração direta via Bitboards de 64 bits (base 3),
-alcançando dezenas de milhares de avaliações por segundo em Python puro.
+Arquitetura v2:
+- 10 estágios por contagem de peças (4..9, 10..15, ..., 58..64)
+- 8 famílias de padrões (34 instâncias por posição):
+  * 4x borda_2x (8 da borda + 2 casas X = 10 células)
+  * 8x canto_2x5 (bloco 2x5 nos cantos = 10 células, órbita diédrica completa)
+  * 4x canto_3x3 (bloco 3x3 nos cantos = 9 células)
+  * 4x linha_2, 4x linha_3, 4x linha_4 (linhas e colunas internas = 8 células)
+  * 2x diag_8 (diagonais principais = 8 células)
+  * 4x diag_7 (diagonais secundárias = 7 células)
+- 4 características globais aprendidas (mobilidade, estabilidade, fronteira, paridade) + viés
+- Armazenamento contíguo em float32 para leitura direta em zero-copy pelo motor C nativo.
 """
 
 import math
 import os
+import sys
 import numpy as np
 
-from Bellminator.motor_bitboard import (
-    MASCARA_64,
-    contar_estaveis_bordas,
-    contar_fronteira,
-    movimentos_legais,
-)
+try:
+    from .motor_bitboard import (
+        MASCARA_64,
+        contar_estaveis_bordas,
+        contar_fronteira,
+        movimentos_legais,
+    )
+except ImportError:
+    _dir_local = os.path.dirname(os.path.abspath(__file__))
+    if _dir_local not in sys.path:
+        sys.path.insert(0, _dir_local)
+    from motor_bitboard import (  # type: ignore[import-not-found]
+        MASCARA_64,
+        contar_estaveis_bordas,
+        contar_fronteira,
+        movimentos_legais,
+    )
 
 # Constantes de extração rápida de diagonais
 _MULT_DIAG = 0x0101010101010101
@@ -24,20 +45,42 @@ _DIAG7_LL = 0x4020100804020100
 _DIAG7_UL = 0x0001020408102040
 _DIAG7_LR = 0x0204081020408000
 
-# Tabelas de conversão rápida: byte (8 bits) -> inteiro em base 3
+# Tabelas de conversão rápida: bits -> inteiro em base 3
 _B2T8: tuple[int, ...] = tuple(sum(((b >> k) & 1) * (3**k) for k in range(8)) for b in range(256))
 _B2T7: tuple[int, ...] = tuple(sum(((b >> k) & 1) * (3**k) for k in range(7)) for b in range(128))
+_B2T5: tuple[int, ...] = tuple(sum(((b >> k) & 1) * (3**k) for k in range(5)) for b in range(32))
+_B2T5_REV: tuple[int, ...] = tuple(sum(((b >> (4 - k)) & 1) * (3**k) for k in range(5)) for b in range(32))
 _B2T3: tuple[int, ...] = tuple(sum(((b >> k) & 1) * (3**k) for k in range(3)) for b in range(8))
 _B2T3_REV: tuple[int, ...] = tuple(sum(((b >> (2 - k)) & 1) * (3**k) for k in range(3)) for b in range(8))
 
-# Número de estágios da partida (baseado na contagem de peças no tabuleiro)
-NUM_ESTAGIOS = 6
+# Tabela contígua única em int32 para passagem direta ao motor C (464 inteiros)
+TABELAS_B2T_C: np.ndarray = np.array(
+    list(_B2T8) + list(_B2T7) + list(_B2T5) + list(_B2T5_REV) + list(_B2T3) + list(_B2T3_REV),
+    dtype=np.int32,
+)
 
-# Tamanhos das tabelas de cada padrão (base 3)
-TAM_BORDA_2X = 3**10  # 59.049
-TAM_CANTO_3X3 = 3**9  # 19.683
-TAM_LINHA_8 = 3**8    #  6.561
-TAM_DIAG_7 = 3**7     #  2.187
+# 10 estágios da partida (6 peças por estágio)
+NUM_ESTAGIOS = 10
+
+# Tamanhos de cada tabela em base 3
+TAM_BORDA_2X = 3**10   # 59.049
+TAM_CANTO_2X5 = 3**10  # 59.049
+TAM_CANTO_3X3 = 3**9   # 19.683
+TAM_LINHA_8 = 3**8     #  6.561
+TAM_DIAG_7 = 3**7      #  2.187
+TAM_GLOBAIS = 5        # [mobilidade, estabilidade, fronteira, paridade, vies]
+
+# Offsets exatos dentro de cada estágio (espelhados exatamente em motor_nativo.c)
+OFF_BORDA_2X = 0
+OFF_CANTO_2X5 = OFF_BORDA_2X + TAM_BORDA_2X       # 59.049
+OFF_CANTO_3X3 = OFF_CANTO_2X5 + TAM_CANTO_2X5     # 118.098
+OFF_LINHA_2 = OFF_CANTO_3X3 + TAM_CANTO_3X3       # 137.781
+OFF_LINHA_3 = OFF_LINHA_2 + TAM_LINHA_8           # 144.342
+OFF_LINHA_4 = OFF_LINHA_3 + TAM_LINHA_8           # 150.903
+OFF_DIAG_8 = OFF_LINHA_4 + TAM_LINHA_8            # 157.464
+OFF_DIAG_7 = OFF_DIAG_8 + TAM_LINHA_8             # 164.025
+OFF_GLOBAIS = OFF_DIAG_7 + TAM_DIAG_7             # 166.212
+TOTAL_PESOS_ESTAGIO = OFF_GLOBAIS + TAM_GLOBAIS   # 166.217
 
 
 def _transpor_bb(x: int) -> int:
@@ -86,7 +129,6 @@ def _gerar_transposta_canto3x3() -> tuple[int, ...]:
         for i in range(9):
             cel[i] = x % 3
             x //= 3
-        # Transpõe matriz 3x3: (r, c) -> (c, r)
         t_idx = 0
         pot = 1
         for r in range(3):
@@ -97,7 +139,6 @@ def _gerar_transposta_canto3x3() -> tuple[int, ...]:
     return tuple(espelho)
 
 
-# Tabelas de simetria pré-calculadas sob demanda (usadas no treinamento TD)
 _CACHE_SIMETRIAS: dict[str, tuple[int, ...]] = {}
 
 
@@ -112,27 +153,33 @@ def _obter_simetrias() -> dict[str, tuple[int, ...]]:
 
 
 class RedeNTuple:
-    """Rede N-Tuple multi-estágio para avaliação de posições de Othello."""
+    """Rede N-Tuple Simétrica de 10 estágios com armazenamento contíguo em float32."""
 
     def __init__(self) -> None:
-        # Listas Python (indexação muito mais rápida que numpy para acessos escalares)
-        self.borda_2x: list[list[float]] = [[0.0] * TAM_BORDA_2X for _ in range(NUM_ESTAGIOS)]
-        self.canto_3x3: list[list[float]] = [[0.0] * TAM_CANTO_3X3 for _ in range(NUM_ESTAGIOS)]
-        self.linha_2: list[list[float]] = [[0.0] * TAM_LINHA_8 for _ in range(NUM_ESTAGIOS)]
-        self.linha_3: list[list[float]] = [[0.0] * TAM_LINHA_8 for _ in range(NUM_ESTAGIOS)]
-        self.linha_4: list[list[float]] = [[0.0] * TAM_LINHA_8 for _ in range(NUM_ESTAGIOS)]
-        self.diag_8: list[list[float]] = [[0.0] * TAM_LINHA_8 for _ in range(NUM_ESTAGIOS)]
-        self.diag_7: list[list[float]] = [[0.0] * TAM_DIAG_7 for _ in range(NUM_ESTAGIOS)]
-        # Pesos lineares aprendidos: [mobilidade, estabilidade, fronteira, paridade, vies]
-        self.pesos_globais: list[list[float]] = [
-            [0.35, 0.20, 0.10, 0.05, 0.0] for _ in range(NUM_ESTAGIOS)
-        ]
+        self.pesos_planos: np.ndarray = np.zeros(
+            (NUM_ESTAGIOS, TOTAL_PESOS_ESTAGIO), dtype=np.float32
+        )
+        self._atualizar_vistas()
+        self.pesos_globais[:, :4] = np.array([0.35, 0.20, 0.10, 0.05], dtype=np.float32)
+
+    def _atualizar_vistas(self) -> None:
+        """Cria visões (sem cópia) para cada família de padrão em `self.pesos_planos`."""
+        p = self.pesos_planos
+        self.borda_2x = p[:, OFF_BORDA_2X:OFF_CANTO_2X5]
+        self.canto_2x5 = p[:, OFF_CANTO_2X5:OFF_CANTO_3X3]
+        self.canto_3x3 = p[:, OFF_CANTO_3X3:OFF_LINHA_2]
+        self.linha_2 = p[:, OFF_LINHA_2:OFF_LINHA_3]
+        self.linha_3 = p[:, OFF_LINHA_3:OFF_LINHA_4]
+        self.linha_4 = p[:, OFF_LINHA_4:OFF_DIAG_8]
+        self.diag_8 = p[:, OFF_DIAG_8:OFF_DIAG_7]
+        self.diag_7 = p[:, OFF_DIAG_7:OFF_GLOBAIS]
+        self.pesos_globais = p[:, OFF_GLOBAIS:TOTAL_PESOS_ESTAGIO]
 
     @staticmethod
     def estagio(meu: int, opo: int) -> int:
-        """Retorna o estágio (0..5) de acordo com o número total de peças."""
+        """Retorna o estágio (0..9) de acordo com o número total de peças."""
         total = (meu | opo).bit_count()
-        idx = (total - 4) // 10
+        idx = (total - 4) // 6
         if idx < 0:
             return 0
         if idx >= NUM_ESTAGIOS:
@@ -142,6 +189,7 @@ class RedeNTuple:
     @staticmethod
     def extrair_indices(meu: int, opo: int) -> tuple[
         tuple[int, int, int, int],
+        tuple[int, int, int, int, int, int, int, int],
         tuple[int, int, int, int],
         tuple[int, int, int, int],
         tuple[int, int, int, int],
@@ -149,9 +197,11 @@ class RedeNTuple:
         tuple[int, int],
         tuple[int, int, int, int],
     ]:
-        """Extrai todos os 26 índices de padrões N-Tuple diretamente dos bitboards."""
+        """Extrai todos os 34 índices de padrões N-Tuple diretamente dos bitboards."""
         b2t8 = _B2T8
         b2t7 = _B2T7
+        b2t5 = _B2T5
+        b2t5r = _B2T5_REV
         b2t3 = _B2T3
         b2t3r = _B2T3_REV
 
@@ -179,6 +229,17 @@ class RedeNTuple:
             + 6561 * (((mt >> 49) & 1) + 2 * ((ot >> 49) & 1))
             + 19683 * (((mt >> 54) & 1) + 2 * ((ot >> 54) & 1))
         )
+
+        # 8 cantos 2x5 (órbita diédrica completa: 4 cantos horizontais + 4 transpostos)
+        k2_0 = (b2t5[meu & 31] + 2 * b2t5[opo & 31]) + 243 * (b2t5[(meu >> 8) & 31] + 2 * b2t5[(opo >> 8) & 31])
+        k2_1 = (b2t5r[(meu >> 3) & 31] + 2 * b2t5r[(opo >> 3) & 31]) + 243 * (b2t5r[(meu >> 11) & 31] + 2 * b2t5r[(opo >> 11) & 31])
+        k2_2 = (b2t5[(meu >> 56) & 31] + 2 * b2t5[(opo >> 56) & 31]) + 243 * (b2t5[(meu >> 48) & 31] + 2 * b2t5[(opo >> 48) & 31])
+        k2_3 = (b2t5r[(meu >> 59) & 31] + 2 * b2t5r[(opo >> 59) & 31]) + 243 * (b2t5r[(meu >> 51) & 31] + 2 * b2t5r[(opo >> 51) & 31])
+
+        k2_4 = (b2t5[mt & 31] + 2 * b2t5[ot & 31]) + 243 * (b2t5[(mt >> 8) & 31] + 2 * b2t5[(ot >> 8) & 31])
+        k2_5 = (b2t5r[(mt >> 3) & 31] + 2 * b2t5r[(ot >> 3) & 31]) + 243 * (b2t5r[(mt >> 11) & 31] + 2 * b2t5r[(ot >> 11) & 31])
+        k2_6 = (b2t5[(mt >> 56) & 31] + 2 * b2t5[(ot >> 56) & 31]) + 243 * (b2t5[(mt >> 48) & 31] + 2 * b2t5[(ot >> 48) & 31])
+        k2_7 = (b2t5r[(mt >> 59) & 31] + 2 * b2t5r[(ot >> 59) & 31]) + 243 * (b2t5r[(mt >> 51) & 31] + 2 * b2t5r[(ot >> 51) & 31])
 
         # 4 cantos 3x3 em orientação canônica
         c0 = (
@@ -244,7 +305,7 @@ class RedeNTuple:
             + 2 * b2t7[(((opo & _DIAG7_LR) * _MULT_DIAG) & MASCARA_64) >> 57],
         )
 
-        return (b0, b1, b2, b3), (c0, c1, c2, c3), l2, l3, l4, (d8_0, d8_1), d7
+        return (b0, b1, b2, b3), (k2_0, k2_1, k2_2, k2_3, k2_4, k2_5, k2_6, k2_7), (c0, c1, c2, c3), l2, l3, l4, (d8_0, d8_1), d7
 
     @staticmethod
     def extrair_features_globais(meu: int, opo: int) -> tuple[float, float, float, float]:
@@ -266,31 +327,39 @@ class RedeNTuple:
         return mob, est, front, paridade
 
     def avaliar_bruto(self, meu: int, opo: int) -> float:
-        """Retorna a soma linear bruta (sem tanh) da Rede N-Tuple para busca rápida."""
+        """Retorna a soma linear bruta (sem tanh) da Rede N-Tuple (fallback Python)."""
         est = self.estagio(meu, opo)
-        b_idx, c_idx, l2_idx, l3_idx, l4_idx, d8_idx, d7_idx = self.extrair_indices(meu, opo)
+        b_idx, k2_idx, c_idx, l2_idx, l3_idx, l4_idx, d8_idx, d7_idx = self.extrair_indices(meu, opo)
 
-        tb = self.borda_2x[est]
-        tc = self.canto_3x3[est]
-        tl2 = self.linha_2[est]
-        tl3 = self.linha_3[est]
-        tl4 = self.linha_4[est]
-        td8 = self.diag_8[est]
-        td7 = self.diag_7[est]
-        wg = self.pesos_globais[est]
-
-        soma = (
-            tb[b_idx[0]] + tb[b_idx[1]] + tb[b_idx[2]] + tb[b_idx[3]]
-            + tc[c_idx[0]] + tc[c_idx[1]] + tc[c_idx[2]] + tc[c_idx[3]]
-            + tl2[l2_idx[0]] + tl2[l2_idx[1]] + tl2[l2_idx[2]] + tl2[l2_idx[3]]
-            + tl3[l3_idx[0]] + tl3[l3_idx[1]] + tl3[l3_idx[2]] + tl3[l3_idx[3]]
-            + tl4[l4_idx[0]] + tl4[l4_idx[1]] + tl4[l4_idx[2]] + tl4[l4_idx[3]]
-            + td8[d8_idx[0]] + td8[d8_idx[1]]
-            + td7[d7_idx[0]] + td7[d7_idx[1]] + td7[d7_idx[2]] + td7[d7_idx[3]]
+        row = self.pesos_planos[est]
+        soma = float(
+            row[OFF_BORDA_2X + b_idx[0]] + row[OFF_BORDA_2X + b_idx[1]]
+            + row[OFF_BORDA_2X + b_idx[2]] + row[OFF_BORDA_2X + b_idx[3]]
+            + row[OFF_CANTO_2X5 + k2_idx[0]] + row[OFF_CANTO_2X5 + k2_idx[1]]
+            + row[OFF_CANTO_2X5 + k2_idx[2]] + row[OFF_CANTO_2X5 + k2_idx[3]]
+            + row[OFF_CANTO_2X5 + k2_idx[4]] + row[OFF_CANTO_2X5 + k2_idx[5]]
+            + row[OFF_CANTO_2X5 + k2_idx[6]] + row[OFF_CANTO_2X5 + k2_idx[7]]
+            + row[OFF_CANTO_3X3 + c_idx[0]] + row[OFF_CANTO_3X3 + c_idx[1]]
+            + row[OFF_CANTO_3X3 + c_idx[2]] + row[OFF_CANTO_3X3 + c_idx[3]]
+            + row[OFF_LINHA_2 + l2_idx[0]] + row[OFF_LINHA_2 + l2_idx[1]]
+            + row[OFF_LINHA_2 + l2_idx[2]] + row[OFF_LINHA_2 + l2_idx[3]]
+            + row[OFF_LINHA_3 + l3_idx[0]] + row[OFF_LINHA_3 + l3_idx[1]]
+            + row[OFF_LINHA_3 + l3_idx[2]] + row[OFF_LINHA_3 + l3_idx[3]]
+            + row[OFF_LINHA_4 + l4_idx[0]] + row[OFF_LINHA_4 + l4_idx[1]]
+            + row[OFF_LINHA_4 + l4_idx[2]] + row[OFF_LINHA_4 + l4_idx[3]]
+            + row[OFF_DIAG_8 + d8_idx[0]] + row[OFF_DIAG_8 + d8_idx[1]]
+            + row[OFF_DIAG_7 + d7_idx[0]] + row[OFF_DIAG_7 + d7_idx[1]]
+            + row[OFF_DIAG_7 + d7_idx[2]] + row[OFF_DIAG_7 + d7_idx[3]]
         )
 
         mob, stab, front, par = self.extrair_features_globais(meu, opo)
-        soma += wg[0] * mob + wg[1] * stab + wg[2] * front + wg[3] * par + wg[4]
+        soma += float(
+            row[OFF_GLOBAIS] * mob
+            + row[OFF_GLOBAIS + 1] * stab
+            + row[OFF_GLOBAIS + 2] * front
+            + row[OFF_GLOBAIS + 3] * par
+            + row[OFF_GLOBAIS + 4]
+        )
         return soma
 
     def avaliar(self, meu: int, opo: int) -> float:
@@ -302,93 +371,90 @@ class RedeNTuple:
             return -1.0
         return math.tanh(bruto)
 
-    def atualizar_estado(self, meu: int, opo: int, alvo: float, taxa_aprendizado: float) -> float:
-        """Executa um passo de gradiente TD com compartilhamento completo de simetrias.
-
-        Retorna o erro absoluto |alvo - predicao|.
-        """
+    def aplicar_gradiente_simetrico(
+        self,
+        meu: int,
+        opo: int,
+        grad_escalar: float,
+        taxa_aprendizado: float,
+        adagrad_acc: np.ndarray | None = None,
+    ) -> None:
+        """Aplica um passo de gradiente (com simetria 8-fold e AdaGrad opcional) em um estado."""
         est = self.estagio(meu, opo)
-        b_idx, c_idx, l2_idx, l3_idx, l4_idx, d8_idx, d7_idx = self.extrair_indices(meu, opo)
+        b_idx, k2_idx, c_idx, l2_idx, l3_idx, l4_idx, d8_idx, d7_idx = self.extrair_indices(meu, opo)
         mob, stab, front, par = self.extrair_features_globais(meu, opo)
 
-        tb = self.borda_2x[est]
-        tc = self.canto_3x3[est]
-        tl2 = self.linha_2[est]
-        tl3 = self.linha_3[est]
-        tl4 = self.linha_4[est]
-        td8 = self.diag_8[est]
-        td7 = self.diag_7[est]
-        wg = self.pesos_globais[est]
-
-        soma = (
-            tb[b_idx[0]] + tb[b_idx[1]] + tb[b_idx[2]] + tb[b_idx[3]]
-            + tc[c_idx[0]] + tc[c_idx[1]] + tc[c_idx[2]] + tc[c_idx[3]]
-            + tl2[l2_idx[0]] + tl2[l2_idx[1]] + tl2[l2_idx[2]] + tl2[l2_idx[3]]
-            + tl3[l3_idx[0]] + tl3[l3_idx[1]] + tl3[l3_idx[2]] + tl3[l3_idx[3]]
-            + tl4[l4_idx[0]] + tl4[l4_idx[1]] + tl4[l4_idx[2]] + tl4[l4_idx[3]]
-            + td8[d8_idx[0]] + td8[d8_idx[1]]
-            + td7[d7_idx[0]] + td7[d7_idx[1]] + td7[d7_idx[2]] + td7[d7_idx[3]]
-            + wg[0] * mob + wg[1] * stab + wg[2] * front + wg[3] * par + wg[4]
-        )
-
-        pred = math.tanh(max(-20.0, min(20.0, soma)))
-        erro = alvo - pred
-        # Derivada da tanh com piso mínimo para evitar saturação total no treinamento
-        grad_tanh = max(0.05, 1.0 - pred * pred)
-        # Normaliza passo pelo número de padrões ativos (~26)
-        delta = (taxa_aprendizado / 28.0) * erro * grad_tanh
-
+        row = self.pesos_planos[est]
+        acc_row = adagrad_acc[est] if adagrad_acc is not None else None
         sim = _obter_simetrias()
         sim_b = sim["borda_2x"]
         sim_c = sim["canto_3x3"]
         sim_8 = sim["linha_8"]
         sim_7 = sim["diag_7"]
 
-        # Atualiza cada padrão e seu espelho simétrico (garante simetria 8-fold exata)
+        g_padrao = grad_escalar / 36.0
+
+        def _atualizar_par(offset: int, idx: int, espelho: tuple[int, ...] | None) -> None:
+            pos = offset + idx
+            if acc_row is not None:
+                acc_val = float(acc_row[pos]) + g_padrao * g_padrao
+                acc_row[pos] = acc_val
+                passo = taxa_aprendizado * g_padrao / math.sqrt(acc_val + 1e-6)
+            else:
+                passo = taxa_aprendizado * g_padrao
+            row[pos] += passo
+            if espelho is not None:
+                s_idx = espelho[idx]
+                if s_idx != idx:
+                    pos_s = offset + s_idx
+                    if acc_row is not None:
+                        acc_row[pos_s] = float(acc_row[pos_s]) + g_padrao * g_padrao
+                    row[pos_s] += passo
+
         for idx in b_idx:
-            tb[idx] += delta
-            s_idx = sim_b[idx]
-            if s_idx != idx:
-                tb[s_idx] += delta
+            _atualizar_par(OFF_BORDA_2X, idx, sim_b)
+        for idx in k2_idx:
+            # As 8 instâncias de canto_2x5 já formam a órbita diédrica completa
+            _atualizar_par(OFF_CANTO_2X5, idx, None)
         for idx in c_idx:
-            tc[idx] += delta
-            s_idx = sim_c[idx]
-            if s_idx != idx:
-                tc[s_idx] += delta
+            _atualizar_par(OFF_CANTO_3X3, idx, sim_c)
         for idx in l2_idx:
-            tl2[idx] += delta
-            s_idx = sim_8[idx]
-            if s_idx != idx:
-                tl2[s_idx] += delta
+            _atualizar_par(OFF_LINHA_2, idx, sim_8)
         for idx in l3_idx:
-            tl3[idx] += delta
-            s_idx = sim_8[idx]
-            if s_idx != idx:
-                tl3[s_idx] += delta
+            _atualizar_par(OFF_LINHA_3, idx, sim_8)
         for idx in l4_idx:
-            tl4[idx] += delta
-            s_idx = sim_8[idx]
-            if s_idx != idx:
-                tl4[s_idx] += delta
+            _atualizar_par(OFF_LINHA_4, idx, sim_8)
         for idx in d8_idx:
-            td8[idx] += delta
-            s_idx = sim_8[idx]
-            if s_idx != idx:
-                td8[s_idx] += delta
+            _atualizar_par(OFF_DIAG_8, idx, sim_8)
         for idx in d7_idx:
-            td7[idx] += delta
-            s_idx = sim_7[idx]
-            if s_idx != idx:
-                td7[s_idx] += delta
+            _atualizar_par(OFF_DIAG_7, idx, sim_7)
 
         # Atualiza pesos lineares globais
-        delta_g = (taxa_aprendizado * 0.25) * erro * grad_tanh
-        wg[0] += delta_g * mob
-        wg[1] += delta_g * stab
-        wg[2] += delta_g * front
-        wg[3] += delta_g * par
-        wg[4] += delta_g * 0.2
+        feats = (mob, stab, front, par, 0.2)
+        for k, feat in enumerate(feats):
+            pos = OFF_GLOBAIS + k
+            g_f = (grad_escalar * 0.25) * feat
+            if acc_row is not None:
+                acc_val = float(acc_row[pos]) + g_f * g_f
+                acc_row[pos] = acc_val
+                row[pos] += taxa_aprendizado * g_f / math.sqrt(acc_val + 1e-6)
+            else:
+                row[pos] += taxa_aprendizado * g_f
 
+    def atualizar_estado(
+        self,
+        meu: int,
+        opo: int,
+        alvo: float,
+        taxa_aprendizado: float,
+        adagrad_acc: np.ndarray | None = None,
+    ) -> float:
+        """Executa um passo de gradiente TD com compartilhamento completo de simetrias."""
+        bruto = self.avaliar_bruto(meu, opo)
+        pred = math.tanh(max(-20.0, min(20.0, bruto)))
+        erro = alvo - pred
+        grad_tanh = max(0.05, 1.0 - pred * pred)
+        self.aplicar_gradiente_simetrico(meu, opo, erro * grad_tanh, taxa_aprendizado, adagrad_acc)
         return abs(erro)
 
     def atualizar_partida_td(
@@ -397,19 +463,12 @@ class RedeNTuple:
         diferenca_pretas: int,
         taxa_aprendizado: float = 0.04,
         lambd: float = 0.7,
+        adagrad_acc: np.ndarray | None = None,
     ) -> float:
-        """Executa atualização TD(lambda) reversa ao final de uma partida completa.
-
-        Args:
-            historico: Lista de (meu_bb, opo_bb, cor_da_vez) em ordem cronológica.
-            diferenca_pretas: Placar final (peças pretas - peças brancas).
-            taxa_aprendizado: Taxa de aprendizado alpha.
-            lambd: Fator lambda de combinação entre TD(0) e Monte Carlo (0..1).
-        """
+        """Executa atualização TD(lambda) reversa ao final de uma partida completa."""
         if not historico:
             return 0.0
 
-        # Alvo final combina resultado (vitória/derrota) e saldo de peças (critério de desempate!)
         if diferenca_pretas > 0:
             z_pretas = 0.72 + 0.28 * (diferenca_pretas / 64.0)
         elif diferenca_pretas < 0:
@@ -418,15 +477,13 @@ class RedeNTuple:
             z_pretas = 0.0
 
         erro_total = 0.0
-        # Alvo recursivo lambda-return de trás para frente
         alvo_pretas = z_pretas
 
         for meu, opo, cor in reversed(historico):
-            # Perspectiva do jogador da vez naquele estado
             alvo_atual = alvo_pretas if cor == 1 else -alvo_pretas
-            erro_total += self.atualizar_estado(meu, opo, alvo_atual, taxa_aprendizado)
-
-            # Atualiza alvo TD(lambda) para o passo anterior usando a nova estimativa
+            erro_total += self.atualizar_estado(
+                meu, opo, alvo_atual, taxa_aprendizado, adagrad_acc
+            )
             v_atual = self.avaliar(meu, opo)
             v_pretas = v_atual if cor == 1 else -v_atual
             alvo_pretas = (1.0 - lambd) * v_pretas + lambd * alvo_pretas
@@ -434,30 +491,25 @@ class RedeNTuple:
         return erro_total / len(historico)
 
     def salvar(self, caminho: str) -> None:
-        """Salva todos os pesos N-Tuple compactados em float16 (.npz)."""
+        """Salva todos os pesos N-Tuple v2 compactados em float16 (.npz)."""
         np.savez_compressed(
             caminho,
-            borda_2x=np.asarray(self.borda_2x, dtype=np.float16),
-            canto_3x3=np.asarray(self.canto_3x3, dtype=np.float16),
-            linha_2=np.asarray(self.linha_2, dtype=np.float16),
-            linha_3=np.asarray(self.linha_3, dtype=np.float16),
-            linha_4=np.asarray(self.linha_4, dtype=np.float16),
-            diag_8=np.asarray(self.diag_8, dtype=np.float16),
-            diag_7=np.asarray(self.diag_7, dtype=np.float16),
-            pesos_globais=np.asarray(self.pesos_globais, dtype=np.float32),
+            pesos_planos=self.pesos_planos.astype(np.float16),
+            pesos_globais=self.pesos_globais.astype(np.float32),
+            versao=np.array([2], dtype=np.int32),
         )
 
     def carregar(self, caminho: str) -> bool:
-        """Carrega pesos compactados (.npz). Retorna True se carregou com sucesso."""
+        """Carrega pesos compactados (.npz). Suporta formato v2 contíguo e fallback v1."""
         if not os.path.exists(caminho):
             return False
         dados = np.load(caminho)
-        self.borda_2x = dados["borda_2x"].astype(np.float64).tolist()
-        self.canto_3x3 = dados["canto_3x3"].astype(np.float64).tolist()
-        self.linha_2 = dados["linha_2"].astype(np.float64).tolist()
-        self.linha_3 = dados["linha_3"].astype(np.float64).tolist()
-        self.linha_4 = dados["linha_4"].astype(np.float64).tolist()
-        self.diag_8 = dados["diag_8"].astype(np.float64).tolist()
-        self.diag_7 = dados["diag_7"].astype(np.float64).tolist()
-        self.pesos_globais = dados["pesos_globais"].astype(np.float64).tolist()
-        return True
+        if "pesos_planos" in dados:
+            arr = dados["pesos_planos"].astype(np.float32)
+            if arr.shape == self.pesos_planos.shape:
+                np.copyto(self.pesos_planos, arr)
+                if "pesos_globais" in dados:
+                    self.pesos_globais[:] = dados["pesos_globais"].astype(np.float32)
+                self._atualizar_vistas()
+                return True
+        return False

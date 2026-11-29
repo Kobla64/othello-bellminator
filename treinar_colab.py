@@ -52,6 +52,13 @@ from bots.bot_dqn import (
     extrair_vetor_estado,
 )
 from treinar_bots import _alvo_resultado, _listar_bits, treinar_ntuple
+from treinar_super_bot import (
+    CAMINHO_PESOS_V2,
+    construir_livro_aberturas,
+    treinar_com_logs,
+    treinar_selfplay_profundo,
+)
+from Bellminator.rede_ntuple import NUM_ESTAGIOS, TOTAL_PESOS_ESTAGIO
 
 
 def _carregar_torch() -> tuple[Any, Any, Any]:
@@ -387,18 +394,28 @@ def main() -> None:
         choices=["todos", "ntuple", "dqn", "alphazero", "registros"],
         default="todos",
     )
-    parser.add_argument("--partidas-ntuple", type=int, default=20000)
+    parser.add_argument("--minutos-ntuple", type=float, default=15.0, help="Minutos de self-play profundo em C para N-Tuple v2.")
     parser.add_argument("--partidas-dataset", type=int, default=2000)
     parser.add_argument("--epocas", type=int, default=35)
-    parser.add_argument("--arquivo-log", type=str, default="")
+    parser.add_argument("--arquivo-log", type=str, default="log_partidas_jogada.txt")
     args = parser.parse_args()
 
     if args.modo == "registros":
-        treinar_com_registros_torneio(args.arquivo_log)
+        rede = RedeNTuple()
+        rede.carregar(CAMINHO_PESOS_V2)
+        acc = np.zeros((NUM_ESTAGIOS, TOTAL_PESOS_ESTAGIO), dtype=np.float32)
+        partidas = treinar_com_logs(rede, acc, args.arquivo_log, epocas=8)
+        rede.salvar(CAMINHO_PESOS_V2)
+        construir_livro_aberturas(rede, partidas, max_posicoes=420)
         return
 
     if args.modo in ("todos", "ntuple"):
-        treinar_ntuple(args.partidas_ntuple, carregar_existente=True)
+        rede = RedeNTuple()
+        rede.carregar(CAMINHO_PESOS_V2)
+        acc = np.zeros((NUM_ESTAGIOS, TOTAL_PESOS_ESTAGIO), dtype=np.float32)
+        partidas_log = treinar_com_logs(rede, acc, args.arquivo_log, epocas=6) if os.path.exists(args.arquivo_log) else []
+        treinar_selfplay_profundo(rede, acc, tempo_segundos=args.minutos_ntuple * 60.0, prof_busca=4)
+        construir_livro_aberturas(rede, partidas_log, max_posicoes=420)
 
     if args.modo in ("todos", "dqn", "alphazero"):
         x, pi, z = gerar_dataset_autojogo_ntuple(args.partidas_dataset)
